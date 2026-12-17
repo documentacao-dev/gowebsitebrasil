@@ -12,6 +12,46 @@ template: false
 **Go 1.28 is not yet released. These are work-in-progress release notes.
 Go 1.28 is expected to be released in February 2027.**
 
+Go 1.28 makes everyday code cleaner and builds leaner. You can now drop
+repetitive [composite literal types](#language) whenever Go can infer them.
+[Builds are typically about 20% faster](#buildspeed) thanks to improved build
+parallelism, less work when compiling generics, and other optimizations, while
+[smarter build cache trimming](#build-cache-trimming) and roughly [20% smaller
+object files](#buildspeed) cut disk usage—especially helpful when running many
+agents in parallel or building inside constrained environments like sandboxes
+and small VMs. On WebAssembly, a new [32-bit `wasip1/wasm32` port](#wasm)
+improves host interoperability and cuts memory usage, while experimental support
+for [WebAssembly stack switching](#wasm) produces smaller, faster binaries.
+
+For faster production services with better diagnostics, the new [SIMD
+APIs](#simd) unlock hardware vector speedups via a portable API that runs
+everywhere and adapts to the host CPU, plus architecture-specific APIs for
+direct access to the breadth of low-level instructions. Meanwhile, a new
+[`sync.Counter`](#sync) avoids contention on heavily updated counters, and a new
+[process memory profile](#procmem-profile) closes the gap between traditional
+heap profiles and actual RAM footprint. HTTP servers can guard against oversized
+inputs with a hardened [form-parsing API](#net-http), while clients get a
+rewritten [`net/http.Transport` connection pool](#net-http) with consistent
+limits across HTTP/1 and HTTP/2 and fewer redundant HTTP/2 connections.
+
+Security gets stronger as Go accelerates its transition to post-quantum
+cryptography<!-- TODO link to /blog/go-256ecc-pqc once CL 874601 lands -->,
+adding [ML-DSA-44 verification for `sum.golang.org`](#go-command) and tightening
+TLS defaults and controls around 256-bit ECC, alongside optimizations that speed
+up ML-KEM, ML-DSA, and SHA-3. Go 1.28 also adds automatic [TLS certificate
+revocation](#upki) checks.
+
+Finally, Go 1.28 previews two major toolchain experiments. With
+`GOEXPERIMENT=vetfiles`, package authors can ship [guardrails for their own
+APIs](#vetfiles): custom static analyzers that `go test` runs automatically on
+the package and any package that imports it, catching misuse without the need to
+configure or run separate analyzer tools. With `GOEXPERIMENT=cgobindings`, you
+can try [cgo without a C toolchain](#cgo), allowing Go packages to call into
+precompiled C libraries with no C compiler needed at build time.
+
+In addition to these highlights, the release includes many other improvements to
+make Go faster, leaner, safer, and easier to use for humans and agents alike.
+
 ## Changes to the language {#language}
 
 <!-- go.dev/issue/12854 -->
@@ -45,6 +85,65 @@ string(97)      // invalid: 97 is not a rune constant
 
 ## Tools {#tools}
 
+### Build speed {#buildspeed}
+
+The `go` command and the compiler employ an optimization
+called "[early export](/issue/15734)" to reduce the latency on
+the critical path of the build: as soon as the compiler has finished
+type checking, it writes the export data and notifies the build
+system, which unblocks the next downstream compilation without waiting
+for the compiler to finish its main task of generating object code.
+
+In addition, the compiler does [less work](/cl/856943) when compiling generics
+and creates roughly 20% smaller object files on average.
+
+Based on these and many other optimizations, builds are typically
+about 20% faster in Go 1.28.
+
+### Changes to type export data {#exportdata}
+
+This release includes a major overhaul of type export data, which is
+the binary file format used to serialize the type information for a
+package. Export data enables separate compilation: it allows the
+compiler to emit just a summary of the API of a lower-level package
+then later use that summary when compiling a higher-level package that
+imports it.
+
+Historically, we have provided a measure of interoperation between the
+two different forms of export data produced by the compiler and by
+Go's standard library type checker `go/types`, whose export data could
+be read and written using the
+[`golang.org/x/tools/go/gcexportdata`](https://pkg.go.dev/golang.org/x/tools/go/gcexportdata)
+package.
+However, this compatibility imposed a major drag on compiler developers.
+This release [decouples](/issue/69491) the two formats so that the compiler's
+("unified") format is internal, produced and consumed only by
+the compiler, using an unstable protocol that allows it to be easily
+changed by compiler developers at any time.
+The `gcexportdata` package will no longer be able to read this format.
+
+The standard library includes a new package,
+[`go/types/exportdata`](/pkg/go/types/exportdata), which provides
+functions to encode and decode
+[`types.Package`](/pkg/go/types#Package) data structures in the
+stable, versioned ("indexed") format. (The standard library previously
+provided the ability to decode this format via the largely deprecated
+[`go/importer`](/pkg/go/importer) package; the ability to encode is new.)
+All our public interfaces use this format.
+The `go list -export` command, which writes and reports the location
+of a file of export data for each listed package, uses this format.
+So too does the standard `go/importer` package,
+and the `golang.org/x/tools/go/gcexportdata` package
+(though neither of these should be used in new code).
+
+The `go/types/exportdata` package also exposes the first public
+interface for writing export data in "shallow" form, which may be more
+efficient for interactive-latency applications such as gopls; see the
+package documentation for details. And it encodes source positions
+losslessly; previously, line numbers were preserved, but both column
+numbers and the effects of [`//line` directives](/wiki/Comments#line)
+were not.
+
 ### Go command {#go-command}
 
 <!-- go.dev/issue/81250 -->
@@ -64,7 +163,124 @@ ML-DSA-44 signature in addition to the existing Ed25519 signature. Setting
 (`GOSUMDB=sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8`)
 restores the previous behavior.
 
-### Vet {#vet}
+<!-- go.dev/issue/29561 -->
+<!-- go.dev/issue/81830 -->
+<a id="build-cache-trimming"></a>
+The `go` command now trims the build cache more promptly when triggered by size
+growth, removing entries that have not been reused, in addition to the existing
+time-based trimming.
+On Linux, the `go` command now does a best effort detection of a nearly full disk
+to trigger trimming the cache and skip caching new object files.
+This can be disabled by setting `GOEXPERIMENT=notrimbuildcache`.
+
+<!-- go.dev/issue/63659 -->
+Passing `-h` or `-help` to a `go` subcommand now prints the command's flags and
+their descriptions.
+
+<!-- A clarification about build IDs for go build and go list: -->
+Recall that both `go build` and `go list` report a build ID, which is a hash
+incorporating the source bits of the input. Importantly, build IDs are
+deterministic, and any change to the input source causes the build ID to change.
+Note that the specific algorithm by which each tool reports its build ID is
+unspecified, and the two may differ.
+
+### Cgo {#cgo}
+
+<!-- go.dev/issue/81662 -->
+Go 1.28 introduces a new experimental mechanism for Go to interoperate with
+C libraries, which can be enabled by setting `GOEXPERIMENT=cgobindings`, together
+with `CGO_ENABLED=bindings` or `CGO_ENABLED=1`.
+Using this mechanism, a Go package without other C code can call into a precompiled C library
+without the need for a C toolchain at Go build time. Please try this new mode if it
+is suitable for your cgo use cases.
+The experimental binding definitions and [`runtime/cgo`](/pkg/runtime/cgo) changes
+are subject to change in the future.
+
+To support this feature, the `runtime/cgo` package has been written so that it
+also can be built without a C toolchain, and so that a full build in the experimental
+`cgobindings` mode can be done without a C toolchain. (`runtime/cgo` still
+requires a C toolchain when built with C sanitizers, but not when built with the Go
+race detector.) Please file an issue if you notice any regressions with this new
+implementation. You may set `GOEXPERIMENT=noruntimecgopurego` to disable it.
+
+### `go test`: workspace-defined vet checks {#vetfiles}
+
+<!-- go.dev/issue/82690, go.dev/issue/82464 -->
+
+This release includes a preview of a new way to publish and share
+automated guardrails without the need for explicit coordination across
+projects or centralized changes to the Go toolchain.
+This experimental [feature](/issue/82464), planned for Go 1.29, allows
+Go packages to declare additional static analyzers that `go test`
+should automatically run when testing either the package itself, or
+other packages that import it.
+This makes it easy to statically enforce your project's internal
+"housekeeping" invariants or detect misuse of its API by clients
+across the Go ecosystem.
+
+When your environment includes `GOEXPERIMENT=vetfiles`, `go test` will
+read `go.vet` files in your project that specify additional
+[analyzers](#go_analysis) and the packages on which they should be run.
+Consider this example from the root directory of the hypothetical
+`example.com/db` module, which provides a database:
+
+```
+// analyzers for the database
+enable ./...     example.com/db/internal/check.Housekeeping[*]
+enable importers example.com/db/internal/check.SQLQuery
+```
+
+The first declaration
+causes the entire `Housekeeping` suite of analyzers to be run over all
+packages of the `example.com/db` module; these analyzers help enforce
+internal invariants of the database itself.
+The second declaration causes the `SQLQuery` analyzer to run over all
+packages that transitively import the `example.com/db` package.
+This allows the maintainers of the database to point out mistakes in
+their clients' use of the database's SQL query interface, in much the
+same way as `go vet` points out mistakes in calls to the `fmt.Printf`
+function.
+
+<!-- TODO(adonovan): link to the blog post, when I've written it. -->
+
+<!-- TODO(adonovan): update this to a permanent URL. -->
+For more information, read the proposed
+[design](https://go.googlesource.com/proposal/+/refs/changes/01/859301/6/design/82464-go-test-analyzers.md).
+We welcome your feedback.
+
+### `go doc` {#go-doc}
+
+<!-- go.dev/issue/54312 -->
+`go doc` no longer rewrites ASCII quote sequences (`''`, ``` `` ```) in doc
+comments into Unicode smart quotes.
+
+### `go fix` {#go-fix}
+
+The `go fix` command contains several new analyzers:
+
+- [`importcomment`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize#hdr-Analyzer_importcomment) removes comments after `package` declarations
+that provide the complete import path; they have been obsolete since Go 1.11 introduced modules.
+
+- [`reflecttypeassert`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize#hdr-Analyzer_reflecttypeassert) suggests replacing two-valued type assertions on the
+result of `(reflect.Value).Interface` (`x, ok := v.Interface().(T)`) with
+`reflect.TypeAssert[T](v)`, added in Go 1.25, which avoids allocating the
+intermediate interface value.
+
+- [`slicesclip`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize#hdr-Analyzer_slicesclip) suggests replacing full slice expressions of the
+form `x[:len(x):len(x)]`, which clip a slice's capacity to its length,
+with the equivalent and more readable `slices.Clip(x)`, added in Go 1.21.
+
+- [`stringintconv`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/stringintconv) suggests replacing conversions of the form `string(x)`, where
+`x` is an integer type other than rune or byte, with an equivalent form:
+`string(rune(x))`, or `fmt.Sprintf("%c", x)`. As of Go 1.28, such conversions
+are rejected by the compiler in files whose Go version is go1.28 or later.
+
+<!-- go.dev/issue/83236 -->
+
+The existing `omitzero` analyzer was removed because it deletes `omitempty` tags, which
+were ignored in `encoding/json` but are read in `encoding/json/v2`.
+
+### `go vet` {#vet}
 
 <!-- go.dev/issue/17747 -->
 The new [`scannererr`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/scannererr)
@@ -75,6 +291,24 @@ go unreported.
 The [`sqlrowserr`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/sqlrowserr)
 analyzer performs a similar check for loops around [`sql.Rows.Next`](/pkg/database/sql#Rows.Next),
 so that iteration errors are correctly distinguished from a smaller result.
+
+<!-- go.dev/issue/62595 -->
+The [`printf`](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/printf)
+analyzer now reports formatting a pointer or channel value with `%d`
+(for files targeting Go 1.27 or later).
+
+### `go fmt` {#gofmt}
+
+<!-- go.dev/issue/76975 -->
+`cmd/gofmt` and `go fmt` no longer rewrite ASCII quote sequences (`''`, ``` `` ```) in doc
+comments into Unicode smart quotes.
+
+### Test2json {#test2json}
+
+<!-- go.dev/issue/61839 -->
+When invoked with a command (`go tool test2json cmd...`), `test2json` now
+synthesizes an `"output"` JSON event if the command exits with a non-zero
+status, matching the output of `go test -json`.
 
 ## Runtime {#runtime}
 
@@ -173,21 +407,98 @@ We expect that Go 1.30 will require a minor release of Go 1.28 or later for boot
 
 <!-- go.dev/issue/83009, go.dev/issue/73787 -->
 
-The new [`simd`](/pkg/simd) and [`simd/archsimd`](/pkg/simd/archsimd) packages provide access to SIMD
-(single instruction, multiple data) operations. The [`simd`](/pkg/simd) package
-provides portable, vector-size-agnostic types and operations, and the
-[`simd/archsimd`](/pkg/simd/archsimd) package provides architecture-specific vector types and
-operations on amd64, arm64, and WebAssembly.
+Go now includes support for hardware-accelerated vector operations on
+`GOARCH=amd64`, `GOARCH=arm64`, `GOARCH=wasm`, and `GOARCH=wasm32`, as well as
+emulated support on all platforms. Vector operations—also known as SIMD or
+Single Instruction, Multiple Data—can dramatically improve performance when
+operating on large amounts of data, from numerical computations to Go's own
+garbage collector.
 
-These packages, and the compiler support for them, can be disabled by
-setting `GOEXPERIMENT=nosimdstable` at build time. This setting is
-expected to be removed in a future release.
+Two new packages provide access to SIMD operations: [`simd`](/pkg/simd) and
+[`simd/archsimd`](/pkg/simd/archsimd). The `simd` package provides an API that
+is completely portable across architectures, old and new CPU models, and even
+different hardware vector sizes. It uses function multi-compilation, so a
+single binary can run across a range of CPU models while automatically taking
+advantage of the best SIMD capabilities and optimizations, as well as the widest
+supported vectors, detected at run time.
 
-Additional, experimental API, including arm64 SVE support, is available
-by setting `GOEXPERIMENT=simd` at build time. That API is not subject
-to the Go 1 compatibility promise.
+The `simd/archsimd` package provides architecture-specific APIs that differ
+between platforms, akin to how the [`syscall`](/pkg/syscall) package differs
+between operating systems. The `archsimd` API is broader than the `simd` API
+but also exposes more of the per-architecture complexities of SIMD code, such as
+CPU feature checks.
 
-TODO: Expand.
+The two packages work together, and you can fluidly move data between them, so
+you get the best of both worlds: you can write portable SIMD code and dip into
+architecture-specific operations when you need a boost from a particular unusual
+instruction.
+
+These packages and their compiler support can be disabled by setting
+`GOEXPERIMENT=nosimdstable` at build time. This setting is expected to be
+removed in a future release.
+
+Additional experimental APIs, including arm64 SVE support and more coverage of
+amd64 AVX operations, are available by setting `GOEXPERIMENT=simd` at build
+time. These APIs are not subject to the
+[Go 1 compatibility promise](/doc/go1compat).
+
+### TLS certificate revocation checking with UPKI {#upki}
+
+<!-- go.dev/issue/82402 -->
+
+[`crypto/tls`](/pkg/crypto/tls/) clients now check end-entity server certificates
+against a local [UPKI revocation cache](https://c2sp.org/upki-revocation).
+If the cache reports a certificate as revoked, the handshake fails with a
+[`CertificateVerificationError`](/pkg/crypto/tls#CertificateVerificationError)
+wrapping [`ErrUPKIRevoked`](/pkg/crypto/tls#ErrUPKIRevoked).
+
+Programs targeting Go 1.28 or later automatically look for a
+[user cache and then a system cache](/pkg/crypto/tls#UPKIRevocationConfig.Directory).
+A system component such as [rustls/upki](https://github.com/rustls/upki) is
+necessary to populate and maintain this cache. This may be provided by your
+operating system, or installed as a user. The [`GODEBUG` setting](/doc/godebug)
+`tlsupki=0` disables automatic discovery. Programs targeting Go 1.27 or earlier
+can opt in with `tlsupki=1`.
+
+By default, verification proceeds if no cache is found, if the cache has no
+information about the certificate, or if the certificate has no embedded
+Signed Certificate Timestamps (SCTs). The new
+[`Config.UPKIRevocation`](/pkg/crypto/tls#Config.UPKIRevocation)
+field lets applications configure an explicit cache directory, change how
+inconclusive checks are handled, or disable checking entirely.
+
+### New go/analysis package {#go_analysis}
+
+<!-- 6-stdlib/99-minor/go/analysis/82465.md -->
+<!-- go.dev/issue/82465 -->
+
+The API of the Go analysis framework, first published in 2019 at
+[`golang.org/x/tools/go/analysis`](https://pkg.go.dev/golang.org/x/tools/go/analysis) as part of the Go 1.12 reorganization
+of `cmd/vet`, is now part of the standard library.
+The new [`go/analysis`](/pkg/go/analysis) package declares the types, such as [`Analyzer`](/pkg/go/analysis#Analyzer),
+[`Pass`](/pkg/go/analysis#Pass), and [`Diagnostic`](/pkg/go/analysis#Diagnostic), that define the interface between analysis
+drivers (such as `cmd/vet`, `gopls`, and `staticcheck`), and specific
+analyzers (sometimes called checks or linters).
+Aside from the package path, the actual API is identical.
+
+Publishing these interfaces in the standard library is a necessary
+step towards [running workspace-defined vet checks in `go test`](#vetfiles),
+described above.
+
+### New go/types/exportdata package {#go_types_exportdata}
+
+<!-- go.dev/issue/69491 -->
+
+The new [`go/types/exportdata`](/pkg/go/types/exportdata) package provides a codec for type
+export data. [`Encode`](/pkg/go/types/exportdata#Encode) returns an encoding of a [`go/types.Package`](/pkg/go/types#Package),
+and [`Decode`](/pkg/go/types/exportdata#Decode) reconstructs the package from that encoding, allowing
+tools to save and reload type information without type-checking
+from source. The encoding may be "deep", describing all objects
+reachable from the package's API, or "shallow", describing only the
+package's own objects.
+This package may be used to decode the files produced by `go list -export`.
+
+See the [Type export data](#exportdata) section for an overview.
 
 ### Minor changes to the library {#minor_library_changes}
 
@@ -207,41 +518,6 @@ The `signature_algorithms_cert` extension is no longer sent, because some
 middleboxes reject it when it includes ML-DSA. As a result, support for SHA-1
 signatures in certificates is no longer advertised by default. The extension
 can be re-enabled, without ML-DSA, with the `tlssigalgscert=1` `GODEBUG` option.
-
-<!-- 6-stdlib/99-minor/crypto/tls/82402.md -->
-Clients now check server certificates against a local
-[UPKI revocation cache](https://c2sp.org/upki-revocation) and reject
-certificates the cache reports as revoked. For programs targeting Go 1.28
-or later, checking is on by default whenever a cache is found, so a
-program's behavior can change when its host
-starts running a cache updater such as `upki fetch`, which some operating
-system distributions ship. The cache is looked for in the user cache
-directory and then the system cache directory: `~/.cache/upki/revocation`
-and `/var/cache/upki/revocation` on Linux and other Unix systems,
-`~/Library/Caches/dev.rustls.upki/revocation` and
-`/Library/Caches/dev.rustls.upki/revocation` on macOS, and
-`%LocalAppData%\rustls\upki\cache\revocation` and
-`%ProgramData%\rustls\upki\cache\revocation` on Windows. Certificates the
-cache has no information about, and certificates without embedded Signed
-Certificate Timestamps, are accepted. Revocation lookups require a cache
-and a certificate chain verified by the TLS client. This includes the ECH
-public-name certificate when ECH is rejected and
-[`Config.EncryptedClientHelloRejectionVerify`](/pkg/crypto/tls#Config.EncryptedClientHelloRejectionVerify) is nil, even when
-[`Config.InsecureSkipVerify`](/pkg/crypto/tls#Config.InsecureSkipVerify) is set.
-
-The new [`Config.UPKIRevocation`](/pkg/crypto/tls#Config.UPKIRevocation) field, of type [`UPKIRevocationConfig`](/pkg/crypto/tls#UPKIRevocationConfig),
-selects a cache directory explicitly, adjusts the policy for inconclusive
-checks, or opts out with its `Disabled` field. Automatic discovery skips
-missing or inaccessible cache paths. Applications can set
-[`UPKIRevocationConfig.MissingData`](/pkg/crypto/tls#UPKIRevocationConfig.MissingData) to [`UPKIRevocationPolicyReject`](/pkg/crypto/tls#UPKIRevocationPolicyReject) to require
-an available index for lookups, or to [`UPKIRevocationPolicyAllow`](/pkg/crypto/tls#UPKIRevocationPolicyAllow) to tolerate
-an unavailable index in an explicitly configured cache. A malformed embedded
-SCT extension causes verification to fail when a cache is explicitly
-configured or found during discovery. A revoked certificate is
-reported as a [`CertificateVerificationError`](/pkg/crypto/tls#CertificateVerificationError) wrapping [`ErrUPKIRevoked`](/pkg/crypto/tls#ErrUPKIRevoked).
-The [`GODEBUG` setting](/doc/godebug) `tlsupki=0` disables checking with
-the platform-default cache. Programs targeting Go 1.27 or earlier use this
-setting by default and can opt in with `tlsupki=1`.
 
 #### [`crypto/x509`](/pkg/crypto/x509/)
 
@@ -307,26 +583,6 @@ The new [`FlagSet.All`](/pkg/flag#FlagSet.All) method returns an iterator over a
 the function [`All`](/pkg/flag#All) does the same for the global [`CommandLine`](/pkg/flag#CommandLine) flag set.
 The new [`Flag.IsSet`](/pkg/flag#Flag.IsSet) field indicates whether the flag has been set.
 
-#### [`go/analysis`](/pkg/go/analysis/)
-
-<!-- 6-stdlib/99-minor/go/analysis/82465.md -->
-<!-- go.dev/issue/82465 -->
-
-The API of the Go analysis framework, first published in 2019 at
-[`golang.org/x/tools/go/analysis`](https://pkg.go.dev/golang.org/x/tools/go/analysis) as part of the Go 1.12 reorganization
-of `cmd/vet`, is now part of the standard library.
-The new [`go/analysis`](/pkg/go/analysis) package declares the types, such as [`Analyzer`](/pkg/go/analysis#Analyzer),
-[`Pass`](/pkg/go/analysis#Pass), and [`Diagnostic`](/pkg/go/analysis#Diagnostic), that define the interface between analysis
-drivers (such as `cmd/vet`, `gopls`, and `staticcheck`), and specific
-analyzers (sometimes called checks or linters).
-Aside from the package name, the actual API is identical.
-
-<!-- go.dev/issue/82690, go.dev/issue/82464
-
-     TODO: I will expand this into a whole section of the
-     release notes when the #82464 work lands. --adonovan
--->
-
 #### [`go/build`](/pkg/go/build/)
 
 <!-- 6-stdlib/99-minor/go/build/75129.md -->
@@ -336,6 +592,19 @@ The [`ArchChar`](/pkg/go/build#ArchChar) function is deprecated, as it no longer
 
 <!-- 6-stdlib/99-minor/go/doc/80118.md -->
 The new [`Deprecated`](/pkg/go/doc#Deprecated) function reports the deprecation notice in a doc comment, if any.
+
+#### [`go/doc/comment`](/pkg/go/doc/comment/)
+
+<!-- go.dev/issue/54312 -->
+<!-- go.dev/issue/76975 -->
+Doc comment parsing no longer rewrites ASCII quote sequences (`''`, ``` `` ```)
+into Unicode smart quotes.
+
+#### [`go/format`](/pkg/go/format/)
+
+<!-- go.dev/issue/76975 -->
+Formatting Go source code no longer rewrites ASCII quote sequences (`''`,
+``` `` ```) in doc comments into Unicode smart quotes.
 
 #### [`go/parser`](/pkg/go/parser/)
 
@@ -391,6 +660,12 @@ that cannot be replaced.
 The new [`FMA32`](/pkg/math#FMA32) function computes `x*y + z` for `float32` values with only one
 rounding. It uses a hardware fused multiply-add instruction where available.
 
+#### [`mime/multipart`](/pkg/mime/multipart/)
+
+<!-- go.dev/issue/82173 -->
+The new [`Reader.ReadFormWithLimits`](/pkg/mime/multipart#Reader.ReadFormWithLimits)
+method permits specifying additional limits on the memory and disk usage of parsed forms.
+
 #### [`net`](/pkg/net/)
 
 <!-- 6-stdlib/99-minor/net/29678.md -->
@@ -407,7 +682,7 @@ by this release of Go can still be read by earlier releases of Go.
 <!-- go.dev/issue/63118 -->
 The unused [`DNSConfigError`](/pkg/net#DNSConfigError) type is deprecated.
 
-#### [`net/http`](/pkg/net/http/)
+#### [`net/http`](/pkg/net/http/) {#net-http}
 
 <!-- 6-stdlib/99-minor/net/http/53208.md -->
 <!-- go.dev/issue/53208 -->
@@ -444,6 +719,42 @@ the connection has nothing to do, restarting it on demand. This
 reduces memory usage for servers with many idle connections or many
 handlers idling mid-response (such as long polls).
 
+<!-- go.dev/issue/82173 -->
+[`Server`](/pkg/net/http#Server) now permits setting limits on the size of parsed data.
+These limits apply to all [`Request`](/pkg/net/http#Request)s originating from the server.
+
+  - [`Server.QueryLimits`](/pkg/net/http#Server.QueryLimits) limits URL query parameters.
+  - [`Server.PostFormLimits`](/pkg/net/http#Server.PostFormLimits) limits `application/x-www-form-urlencoded` forms (post forms).
+  - [`Server.MultipartFormLimits`](/pkg/net/http#Server.MultipartFormLimits) limits `multipart/form-data` forms (multipart forms).
+
+The existing [`Request.ParseForm`](/pkg/net/http#Request.ParseForm) and
+[`Request.FormValue`](/pkg/net/http#Request.FormValue) methods
+blend URL query parameters, post form values, and multipart forms.
+[`Request`](/pkg/net/http#Request) now provides ways to parse and access
+URL query parameters and form data distinctly:
+
+  - The new [`Request.Query`](/pkg/net/http#Request.Query) field contains URL query parameters,
+    and the existing [`Request.PostForm`](/pkg/net/http#Request.PostForm) field contains form values.
+  - The new [`Request.QueryValue`](/pkg/net/http#Request.QueryValue) method returns a named URL query parameter,
+    and the existing [`Request.PostFormValue`](/pkg/net/http#Request.PostFormValue) method returns a named form value.
+  - The new [`Request.ParseQuery`](/pkg/net/http#Request.ParseQuery) method parses URL query parameters.
+  - The new [`Request.ParsePostForm`](/pkg/net/http#Request.ParsePostForm) method parses form values.
+
+The new [`Server.DisableImplicitMultipartForm`](/pkg/net/http#Server.DisableImplicitMultipartForm)
+field permits clearly distinguishing between post forms and multipart forms.
+When set, [`Request`](/pkg/net/http#Request)s originating from a server will only parse
+multipart forms in methods which explicitly operate on multipart forms.
+In particular, [`Request.FormValue`](/pkg/net/http#Request.FormValue) and
+[`Request.PostFormValue`](/pkg/net/http#Request.PostFormValue) will not parse multipart forms,
+and multipart form parsing will not populate [`Request.PostForm`](/pkg/net/http#Request.PostForm).
+
+In addition, new [`Request`](/pkg/net/http#Request) methods permit limiting the size of parsed data
+(superseding the server limits when present):
+
+  - [`Request.ParseQueryWithLimits`](/pkg/net/http#Request.ParseQueryWithLimits)
+  - [`Request.ParsePostFormWithLimits`](/pkg/net/http#Request.ParsePostFormWithLimits)
+  - [`Request.ParseMultipartFormWithLimits`](/pkg/net/http#Request.ParseMultipartFormWithLimits)
+
 <!-- 6-stdlib/99-minor/net/http/82272.md -->
 <!-- go.dev/issue/82272 -->
 
@@ -467,6 +778,10 @@ The new [`MustParse`](/pkg/net/url#MustParse) function returns the parsed [`URL`
 or panics on error.
 It can simplify some common uses of [`Parse`](/pkg/net/url#Parse).
 For instance, initializing variables with valid URL string constants.
+
+<!-- go.dev/issue/82173 -->
+The new [`ParseQueryWithLimits`](/pkg/net/url#ParseQueryWithLimits) function permits
+specifying a limit on the number of parsed query values.
 
 #### [`reflect`](/pkg/reflect/)
 
@@ -507,26 +822,11 @@ New [`Regexp.All`](/pkg/regexp#Regexp.All), [`Regexp.AllIndex`](/pkg/regexp#Rege
 The new [`Regexp.SplitSeq`](/pkg/regexp#Regexp.SplitSeq) method iterates over the results of splitting the input with the
 regular expression.
 
-#### [`simd`](/pkg/simd/)
+#### [`runtime/secret`](/pkg/runtime/secret/)
 
-<!-- 6-stdlib/99-minor/simd/83009.md -->
-The new [`simd`](/pkg/simd) package provides portable, vector-size-agnostic SIMD
-types and operations. On architectures supported by [`simd/archsimd`](/pkg/simd/archsimd),
-the simd package uses multi-compilation and runtime feature detection to
-transparently utilize the largest vectors and latest CPU features
-supported by the hardware a program is running on, regardless of where
-it was compiled. On unsupported architectures, or if hardware vector
-acceleration isn't available, it falls back to emulation.
-<!-- go.dev/issue/83009 -->
-<!-- TODO: expand into a release note section for simd and simd/archsimd. -->
-
-#### [`simd/archsimd`](/pkg/simd/archsimd/)
-
-<!-- 6-stdlib/99-minor/simd/archsimd/83009.md -->
-The new [`simd/archsimd`](/pkg/simd/archsimd) package provides access to architecture-specific
-SIMD (single instruction, multiple data) vector types and operations on
-amd64, arm64, and wasm.
-<!-- go.dev/issue/83009 -->
+<!-- go.dev/issue/21865 -->
+The experimental [`runtime/secret`](/pkg/runtime/secret) package (enabled with
+`GOEXPERIMENT=runtimesecret`) now supports `linux/loong64`.
 
 #### [`strconv`](/pkg/strconv/)
 
@@ -538,7 +838,7 @@ the literal uses a hexadecimal or octal escape, as in
 sole byte had the same numeric value as the rune, which is incorrect
 for non-ASCII.)
 
-#### [`sync`](/pkg/sync/)
+#### [`sync`](/pkg/sync/) {#sync}
 
 <!-- 6-stdlib/99-minor/sync/80645.md -->
 <!-- go.dev/issue/80645 -->
@@ -606,6 +906,17 @@ made with [`Since`](/pkg/time#Since).
 The aix/ppc64 port (`GOOS=aix GOARCH=ppc64`) has been marked [broken](/wiki/PortingPolicy#broken-ports).
 See [issue 83648](/issue/83648) for details.
 
+### Darwin {#darwin}
+
+<!-- go.dev/issue/82086 -->
+
+Go 1.28 is the last release that will run on macOS 13 Ventura. Go 1.29 will require macOS 14 Sonoma or later.
+
+### OpenBSD {#openbsd}
+
+<!-- go.dev/issue/59866 -->
+The `openbsd/amd64` port now supports the PIE build mode (`-buildmode=pie`).
+
 ### WebAssembly {#wasm}
 
 <!-- go.dev/issue/63131 -->
@@ -613,104 +924,22 @@ See [issue 83648](/issue/83648) for details.
 A fully 32-bit implementation of the WebAssembly port has been added under `GOARCH=wasm32` on `GOOS=wasip1`. This is similar to `GOARCH=wasm`, except that pointers and `int` are 32-bit, providing better interoperability with the host.
 Compared to `GOARCH=wasm`, this port is expected to use a smaller amount of the linear memory.
 
-## TODO
+<!-- go.dev/issue/81963 -->
 
-### TODO: accepted [proposal 21865](/issue/21865) (from RELNOTE comment in [CL 762120](/cl/762120))
-- `runtime/secret: add new package`
-- `runtime/secret: enable secret support on loong64`
+For `GOARCH=wasm`, the `GOWASM` environment variable now accepts a new
+value, `stackswitch`.
+When the `GOWASM=stackswitch` feature flag is set at build time, the runtime
+uses experimental WebAssembly
+[stack switching](https://github.com/WebAssembly/stack-switching)
+continuations to switch goroutines instead of unwinding and rewinding the
+WebAssembly stack.
+This allows the compiler to generate structured control flow, resulting in some initial general performance optimizations.
+Binaries are about 7% smaller and most code runs faster.
 
-### TODO: accepted [proposal 40337](/issue/40337) (from RELNOTE comment in [CL 848607](/cl/848607))
-- `crypto/dsa: deprecate and remove from crypto/x509 and x/crypto/ssh`
-- `ssh: remove DSA support`
+See the [WebAssembly wiki page](/wiki/WebAssembly) for supported engines,
+versions, platforms, and flags.
+See [issue 81963](/issue/81963) for details and to provide feedback.
 
-### TODO: accepted [proposal 61236](/issue/61236) (from RELNOTE comment in [CL 790320](/cl/790320), RELNOTE comment in [CL 790321](/cl/790321))
-- `sync/atomic: add Uint64Pair`
-- `cmd/compile: add align128 compiler marker for 128-bit struct alignment`
-- `cmd/internal/obj/arm64: add CASPA/CASPAL/CASPL pair atomic instructions`
+Special thanks to Ezra Cooper at the University of Edinburgh for
+contributing to the design and implementation of this work.
 
-### TODO: accepted [proposal 61839](/issue/61839) (from RELNOTE comment in [CL 852145](/cl/852145))
-- `testing: report non-zero exit status in -json output`
-- `cmd/test2json: report non-zero exit status in JSON output`
-
-### TODO: accepted [proposal 62595](/issue/62595) (from RELNOTE comment in [CL 797320](/cl/797320))
-- `go/analysis/passes/printf: disallow %d formatting of pointers`
-- `go/analysis/passes/printf: reject %d of pointer or chan`
-
-### TODO: accepted [proposal 63659](/issue/63659) (from RELNOTE comment in [CL 802680](/cl/802680))
-- `all: standardize -help behavior in go project tools`
-- `cmd/go: print flags in -h / -help`
-
-### TODO: accepted [proposal 63999](/issue/63999) (from RELNOTE comment in [CL 802980](/cl/802980))
-- `sync/atomic: add Max/Min operators`
-- `cmd/internal/obj/arm64: add LDSMAX, LDSMIN, LDUMAX, LDUMIN instructions`
-
-### TODO: accepted [proposal 69491](/issue/69491) (from RELNOTE comment in [CL 826645](/cl/826645), RELNOTE comment in [CL 861988](/cl/861988), RELNOTE comment in [CL 862135](/cl/862135), RELNOTE comment in [CL 862136](/cl/862136), RELNOTE comment in [CL 863174](/cl/863174), RELNOTE comment in [CL 863701](/cl/863701), RELNOTE comment in [CL 864553](/cl/864553), RELNOTE comment in [CL 864554](/cl/864554), RELNOTE comment in [CL 864555](/cl/864555), RELNOTE comment in [CL 864556](/cl/864556), RELNOTE comment in [CL 864557](/cl/864557), RELNOTE comment in [CL 864558](/cl/864558), RELNOTE comment in [CL 864559](/cl/864559), RELNOTE comment in [CL 864560](/cl/864560), RELNOTE comment in [CL 866026](/cl/866026), RELNOTE comment in [CL 866169](/cl/866169), RELNOTE comment in [CL 866561](/cl/866561), RELNOTE comment in [CL 866562](/cl/866562), RELNOTE comment in [CL 866563](/cl/866563), RELNOTE comment in [CL 866564](/cl/866564), RELNOTE comment in [CL 866565](/cl/866565), RELNOTE comment in [CL 866671](/cl/866671), RELNOTE comment in [CL 866708](/cl/866708), RELNOTE comment in [CL 866864](/cl/866864), RELNOTE comment in [CL 869381](/cl/869381), RELNOTE comment in [CL 869402](/cl/869402))
-- `go/types/exportdata: add Encode, Decode functions [freeze exception]`
-- `go/gcexportdata: update package docs + minor tweaks`
-- `internal/gcimporter: break dependency on objectpath`
-- `internal/gcimporter: {En,De}code API`
-- `internal/gcimporter: remove old API`
-- `internal/gcimporter: move legacy code to gcexportdata`
-- `internal/gcimporter: lossless position encoding`
-- `internal/gcimporter: use only the public API in tests`
-- `internal/gcimporter: delete dead and duplicate tests`
-- `internal/gcimporter: split gcimporter_test.go by kind of test`
-- `internal/gcimporter: enable K case of TestIssue61561`
-- `internal/gcimporter: express compiler tests as a txtar corpus`
-- `internal/gcimporter: dissolve iexport_go118_test.go`
-- `internal/gcimporter: compare std export data from go list with source`
-- `internal/gcimporter: add compatibility test for export data`
-- `internal/exportdata: rename from internal/gcimporter`
-- `internal/exportdata: improve package doc`
-- `internal/gcimporter: merge the std round-trip tests`
-- `internal/gcimporter: type-check corpus cases against decoded deps`
-- `internal/gcimporter: move remaining source-text tests to the corpus`
-- `internal/gcimporter: tighten comparison of decoded packages`
-- `internal/gcimporter: reorganize test files`
-- `{std,cmd}/vendor: update x/tools to 1257c91`
-- `go/types/exportdata: publish codec for i-format type export data`
-- `internal/exportdata: isolate environment-specific test code`
-- `all: use go/types/exportdata instead of vendored gcexportdata`
-- `internal/exportdata: delegate to go/types/exportdata in go1.28`
-
-### TODO: accepted [proposal 70638](/issue/70638) (from RELNOTE comment in [CL 798580](/cl/798580), RELNOTE comment in [CL 801000](/cl/801000))
-- `go/types: add Info.ImplicitConversions mapping`
-- `gopls/internal/analysis/ptrtoerror: detect inconsistent use of E/*E as error`
-- `gopls/internal/analysis/ptrtoerror: support type assert and instances`
-
-### TODO: accepted [proposal 71105](/issue/71105) (from RELNOTE comment in [CL 805300](/cl/805300), RELNOTE comment in [CL 807460](/cl/807460), RELNOTE comment in [CL 807461](/cl/807461))
-- `cmd/compile: change GORISCV64=rva20u64 to include compressed instructions`
-- `cmd/internal/obj/riscv: use compressed branch instructions`
-- `cmd/internal/obj/riscv: compress function returns`
-- `cmd/internal/obj/riscv: compress jumps with known immediates`
-
-### TODO: accepted [proposal 76975](/issue/76975) (from RELNOTE comment in [CL 732420](/cl/732420), RELNOTE comment in [CL 801520](/cl/801520)), accepted [proposal 54312](/issue/54312) (from RELNOTE comment in [CL 732420](/cl/732420))
-- `` go/doc: reconsider comment rewrites of `''` to `”` ``
-- `cmd/gofmt: don't rewrite into smart quotes`
-- `go/doc/comment: never rewrite into smart quotes`
-- `/internal/godoc/dochtml/internal/render: fix tests`
-
-### TODO: accepted [proposal 78387](/issue/78387) (from RELNOTE comment in [CL 816700](/cl/816700))
-- `` cmd/go: disallow `go list ...` in module mode ``
-- `gopls/internal/test/marker: do not use go list ... in module mode`
-
-### TODO: accepted [proposal 78902](/issue/78902) (from RELNOTE comment in [CL 801681](/cl/801681), RELNOTE comment in [CL 819140](/cl/819140))
-- `simd: architecture and vector-size agnostic SIMD intrinsics under a GOEXPERIMENT`
-- `internal/cpu: detect RISC-V VLENB when the vector extension is available`
-- `simd, simd/archsimd: correct package documentation`
-
-### TODO: accepted [proposal 79427](/issue/79427) (from RELNOTE comment in [CL 805500](/cl/805500), RELNOTE comment in [CL 824004](/cl/824004), RELNOTE comment in [CL 826624](/cl/826624), RELNOTE comment in [CL 826645](/cl/826645), RELNOTE comment in [CL 829444](/cl/829444), RELNOTE comment in [CL 852225](/cl/852225), RELNOTE comment in [CL 861988](/cl/861988), RELNOTE comment in [CL 863174](/cl/863174), RELNOTE comment in [CL 866671](/cl/866671))
-- `cmd/compile,cmd/go: decouple export data formats used by compiler and x/tools`
-- `cmd/export: implement a simple cmd/export tool`
-- `go/analysis/unitchecker: export type information`
-- `go/analysis/unitchecker: remove export data framing`
-- `go/gcexportdata: update package docs + minor tweaks`
-- `go/gcexportdata: restrict transitive dependencies`
-- `go/gcexportdata: clarify which export files require NewReader`
-- `internal/gcimporter: break dependency on objectpath`
-- `internal/gcimporter: move legacy code to gcexportdata`
-- `{std,cmd}/vendor: update x/tools to 1257c91`
-
-### TODO: accepted [proposal 81662](/issue/81662) (from RELNOTE comment in [CL 832864](/cl/832864))
-- `cmd/cgo: add cgo without a C toolchain as a GOEXPERIMENT`
-- `internal/goexperiment: add cgobindings experiment`
